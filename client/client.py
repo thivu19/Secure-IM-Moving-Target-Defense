@@ -181,6 +181,7 @@ class Client:
                 print("  /decline <user>    decline an incoming invite")
                 print("  /msg <text>        send a message in the current chat")
                 print("  /end               end the current chat")
+                print("  /migrate           change the active chat's listening port")
                 print("  /quit              log out and exit")
                 print("  /help              show this list\n")
 
@@ -235,11 +236,19 @@ class Client:
                     print("No active chat.")
 
             # MTD HOOK (Section 5): add a manual trigger for the demo, e.g.
-            # elif line == "/migrate":
-            #     if self.chat_conn and self.chat_conn.alive:
-            #         self.chat_conn.migrate()
-            #     else:
-            #         print("No active chat to migrate.")
+            elif line == "/migrate":
+                if self.chat_conn and self.chat_conn.alive:
+                    try:
+                        print("\n[mtd] starting port migration...")
+                        self.chat_conn.migrate()
+
+                        new_port = self.chat_conn.sock.getsockname()[1]
+                        print(f"\n[mtd] migration successful! New port: {new_port}")
+
+                    except Exception as e:
+                        print(f"\n[mtd] migration failed: {e}")
+                else:
+                    print("No active chat to migrate.")
 
             elif line == "/quit":
                 if self.chat_conn:

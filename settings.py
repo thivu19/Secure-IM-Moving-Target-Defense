@@ -25,7 +25,7 @@ KEYS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "keys")
 DEBUG = True 
 
 # ---- Section 5: MTD (uncomment and tune during implementation) ----
-# MIGRATION_INTERVAL_SEC = 60     # move on a fixed schedule
-# RISK_THRESHOLD         = 5      # risk score that triggers an early move
-# RISK_COOLDOWN_SEC      = 10     # minimum gap between moves (anti forced-migration)
-# MAX_MOVES              = 5      # cap on moves in a session
+MIGRATION_INTERVAL_SEC = 60     # move on a fixed schedule
+RISK_THRESHOLD         = 5      # risk score that triggers an early move
+RISK_COOLDOWN_SEC      = 10     # minimum gap between moves (anti forced-migration)
+MAX_MOVES              = 5      # cap on moves in a session

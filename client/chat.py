@@ -19,10 +19,17 @@ import socket
 import threading
 
 import settings
+from common import crypto
 from common import messages as M
 from common.framing import send_msg, recv_msg
 from common.secure_channel import SecureChannel, SecurityError
 from client.handshake import peer_handshake
+from client.migration import (
+    create_listener,
+    generate_token,
+    migration_proof,
+    verify_migration_proof,
+)
 
 
 class ChatConnection:
@@ -38,6 +45,22 @@ class ChatConnection:
         self.chan = None                      # SecureChannel once the handshake completes
         self._on_message = None
         self._on_close = None
+
+        self.migration_key = None
+        self.migration_epoch = 0
+        self.migration_count = 0
+
+        self._socket_lock = threading.RLock()
+        self._send_lock = threading.Lock()
+
+        # MTD synchronization
+        self._recv_lock = threading.Lock()
+        self._migration_lock = threading.Lock()
+        self._migrating = False
+        self._old_socket_drained = threading.Event()
+        self._migration_old_sock = None
+        self._migration_complete = threading.Event()
+        self._migration_complete.set()
 
     # ---- establishing the direct link ----
     def listen_and_accept(self, bind_host, bind_port):
@@ -63,15 +86,27 @@ class ChatConnection:
     def _do_handshake(self):
         """Authenticated DH with the peer, then build the per-session SecureChannel."""
         secret = peer_handshake(
-            self.sock, self.me, self.peer, self.session_id,
+            self.sock,
+            self.me,
+            self.peer,
+            self.session_id,
             is_initiator=(self.role == "initiator"),
             my_private_key=self.my_private_key,
-            peer_public_key=self.peer_public_key,
+            peer_public_key=self.peer_public_key
         )
+
         self.chan = SecureChannel(
-            secret, self.session_id,
-            is_initiator=(self.role == "initiator"), me=self.me,
+            secret,
+            self.session_id,
+            is_initiator=(self.role == "initiator"),
+            me=self.me
         )
+
+        self.migration_key = crypto.derive_key(
+            secret,
+            "mtd:migration-proof"
+        )
+
         if settings.DEBUG:
             print(f"\n[secure] authenticated key exchange with {self.peer} done -- "
                   f"session key derived directly (server never saw it)")
@@ -82,46 +117,392 @@ class ChatConnection:
         self._on_close = on_close
         threading.Thread(target=self._recv_loop, daemon=True).start()
 
+    
+    def _handle_migrate(self, msg, old_sock):
+        """
+        Peer side: connect to the new port and acknowledge migration.
+        Reuses the existing SecureChannel.
+        """
+
+        # Prevent overlapping migrations.
+        with self._migration_lock:
+            if self._migrating:
+                raise RuntimeError("A migration is already in progress")
+
+            if self.migration_count >= settings.MAX_MOVES:
+                raise RuntimeError("Maximum number of migrations reached")
+
+            self._migrating = True
+
+        new_sock = None
+
+        try:
+            new_port = msg.get("new_port")
+            token_hex = msg.get("token")
+            epoch = msg.get("epoch")
+
+            # Validate migration information.
+            if not isinstance(new_port, int) or not (
+                settings.P2P_PORT_MIN <= new_port <= settings.P2P_PORT_MAX
+            ):
+                raise ValueError("Invalid migration port")
+
+            if not isinstance(token_hex, str):
+                raise ValueError("Invalid migration token")
+
+            if not isinstance(epoch, int) or epoch != self.migration_epoch + 1:
+                raise ValueError("Invalid migration epoch")
+
+            try:
+                token = bytes.fromhex(token_hex)
+            except ValueError:
+                raise ValueError("Invalid migration token encoding")
+
+            if len(token) != 32:
+                raise ValueError("Invalid migration token length")
+
+            if self.migration_key is None:
+                raise SecurityError("Migration key is unavailable")
+
+            # Determine the peer's address from the existing connection.
+            peer_host = old_sock.getpeername()[0]
+
+            # Connect to the peer's new listening port.
+            new_sock = socket.create_connection(
+                (peer_host, new_port),
+                timeout=10
+            )
+            new_sock.settimeout(None)
+
+            # Generate proof using the original handshake-derived key.
+            proof = migration_proof(
+                self.migration_key,
+                token,
+                epoch
+            )
+
+            ack = {
+                "type": M.MIGRATE_ACK,
+                "proof": proof.hex()
+            }
+
+            # Send ACK through the existing SecureChannel.
+            with self._send_lock:
+                sealed = self.chan.seal(M.encode(ack))
+                send_msg(new_sock, M.encode(sealed))
+
+            # Switch to the new socket.
+            with self._socket_lock:
+                self.sock = new_sock
+                self.migration_epoch = epoch
+                self.migration_count += 1
+
+            new_sock = None  # Ownership transferred to the chat connection.
+
+            # Close the old connection after sending the ACK.
+            try:
+                old_sock.close()
+            except OSError:
+                pass
+
+            if settings.DEBUG:
+                print(f"\n[mtd] migrated connection to port {new_port}")
+
+        except Exception:
+            if new_sock is not None:
+                try:
+                    new_sock.close()
+                except OSError:
+                    pass
+            raise
+
+        finally:
+            # Always allow the peer to send messages again.
+            with self._migration_lock:
+                self._migrating = False
+
+
+    def is_migrating(self):
+        """
+        Check if a migration is currently in progress.
+        """
+        with self._migration_lock:
+            return self._migrating
+
+    
+    def migrate(self, bind_host=settings.SERVER_HOST):
+        """
+        Initiate a port migration while preserving the existing SecureChannel.
+        """
+        if not self.alive or self.chan is None:
+            raise ConnectionError("Chat connection is not active")
+
+        # Prevent multiple migrations from running simultaneously.
+        with self._migration_lock:
+            if self._migrating:
+                raise RuntimeError("A migration is already in progress")
+
+            if self.migration_count >= settings.MAX_MOVES:
+                raise RuntimeError("Maximum number of migrations reached")
+
+            self._migrating = True
+
+        listener = None
+        new_sock = None
+        migration_request_sent = False
+
+        try:
+            new_epoch = self.migration_epoch + 1
+
+            # Create a new listener on a random available port.
+            with self._socket_lock:
+                old_sock = self.sock
+
+            if old_sock is None:
+                raise ConnectionError("Chat socket is not available")
+
+            listener, new_port = create_listener(
+                bind_host,
+                old_sock.getsockname()[1]
+            )
+
+            token = generate_token()
+
+            # Prepare to track the old socket until it is fully drained.
+            with self._socket_lock:
+                self._migration_old_sock = old_sock
+
+            self._old_socket_drained.clear()
+            self._migration_complete.clear()
+
+            migrate_msg = {
+                "type": M.MIGRATE,
+                "new_port": new_port,
+                "token": token.hex(),
+                "epoch": new_epoch
+            }
+
+            # Send MIGRATE through the existing secure channel.
+            with self._send_lock:
+                sealed = self.chan.seal(M.encode(migrate_msg))
+                send_msg(old_sock, M.encode(sealed))
+                migration_request_sent = True
+            if settings.DEBUG:
+                print(f"\n[mtd] requesting migration to port {new_port}")
+
+            # Wait for the peer to reconnect.
+            listener.settimeout(15)
+            new_sock, _ = listener.accept()
+            new_sock.settimeout(None)
+
+            # Receive MIGRATE_ACK from the new socket.
+            raw_ack = M.decode(recv_msg(new_sock))
+
+            # Wait until the receive thread has drained the old socket.
+            if not self._old_socket_drained.wait(timeout=15):
+                raise ConnectionError(
+                    "Timed out waiting for the old socket to drain"
+                )
+
+            # Now it is safe to advance the receive sequence.
+            with self._recv_lock:
+                inner_ack = self.chan.open(raw_ack)
+
+            ack = M.decode(inner_ack)
+
+            if ack.get("type") != M.MIGRATE_ACK:
+                raise SecurityError("Expected MIGRATE_ACK")
+
+            proof_hex = ack.get("proof")
+            if not isinstance(proof_hex, str):
+                raise SecurityError("Missing migration proof")
+
+            try:
+                proof = bytes.fromhex(proof_hex)
+            except ValueError:
+                raise SecurityError("Invalid migration proof encoding")
+
+            if not verify_migration_proof(
+                self.migration_key,
+                token,
+                new_epoch,
+                proof
+            ):
+                raise SecurityError("Invalid migration proof")
+
+            # Switch to the new socket.
+            with self._socket_lock:
+                self.sock = new_sock
+                self.migration_epoch = new_epoch
+                self.migration_count += 1
+                self._migration_old_sock = None
+
+            new_sock = None     # Ownership transferred to the chat connection.
+
+            # Release the receive thread onto the new socket.
+            self._migration_complete.set()  
+
+            try:
+                old_sock.close()
+            except OSError:
+                pass
+
+            if settings.DEBUG:
+                print(
+                    f"\n[mtd] migration successful; "
+                    f"now listening on port {new_port}"
+                )
+
+        except Exception:
+            if new_sock is not None:
+                try:
+                    new_sock.close()
+                except OSError:
+                    pass
+
+            if migration_request_sent:
+                # The peer may already have switched sockets.
+                # The existing connection can no longer be trusted.
+                with self._socket_lock:
+                    self._migration_old_sock = None
+
+                try:
+                    old_sock.close()
+                except OSError:
+                    pass
+
+                self._migration_complete.set()
+
+            raise
+
+        finally:
+            if listener is not None:
+                try:
+                    listener.close()
+                except OSError:
+                    pass
+
+            # Clear migration socket tracking.
+            with self._socket_lock:
+                self._migration_old_sock = None
+
+            # Ensure the receive thread cannot remain blocked.
+            self._migration_complete.set()
+
+            # Allow normal chat messages and future migrations again.
+            with self._migration_lock:
+                self._migrating = False
+
     def _recv_loop(self):
         try:
             while self.alive:
-                raw = M.decode(recv_msg(self.sock))
+
+                # Always read from the current socket
+                with self._socket_lock:
+                    current_sock = self.sock
+
                 try:
-                    inner = self.chan.open(raw)          # verify + decrypt
+                    raw = M.decode(recv_msg(current_sock))
+                except (ConnectionError, OSError):
+                    # Check whether this is the old socket being closed for migration.
+                    with self._socket_lock:
+                        is_migration_socket = (
+                            current_sock is self._migration_old_sock
+                        )
+
+                        if current_sock is not self.sock and not is_migration_socket:
+                            continue
+
+                    if is_migration_socket:
+                        # All messages from the old socket have now been consumed.
+                        self._old_socket_drained.set()
+
+                        # Wait until the migration thread switches to the new socket.
+                        self._migration_complete.wait()
+
+                        continue
+
+                    raise
+
+                try:
+                    with self._recv_lock:
+                        inner = self.chan.open(raw)
                 except SecurityError:
                     if settings.DEBUG:
-                        self._on_message("[secure] dropped a message that failed "
-                                         "its integrity/freshness check")
-                    continue                             # reject, don't disconnect
+                        self._on_message(
+                            "[secure] dropped a message that failed "
+                            "its integrity/freshness check"
+                        )
+                    continue
+
                 msg = M.decode(inner)
                 t = msg.get("type")
-                # MTD HOOK (Section 5): a MIGRATE message would be handled here.
+
+                # Handle incoming migration
+                if t == M.MIGRATE:
+                    self._handle_migrate(msg, current_sock)
+                    continue
+
                 if t == M.CHAT_END:
                     self._on_message(f"[{self.peer} ended the chat]")
                     break
+
                 elif t == M.CHAT_MSG:
-                    self._on_message(f"{self.peer}: {msg.get('text', '')}")
-        except (ConnectionError, ValueError, OSError):
+                    self._on_message(
+                        f"{self.peer}: {msg.get('text', '')}"
+                    )
+
+        except (ConnectionError, ValueError, OSError) as e:
             if self.alive:
-                self._on_message(f"[connection to {self.peer} lost]")
+                self._on_message(f"[connection to {self.peer} lost: {e}]")
+
         finally:
             self.alive = False
-            self.chan = None                             # key erasure
-            if self.sock:
+            self.chan = None
+            self.migration_key = None
+
+            with self._socket_lock:
+                current_sock = self.sock
+                self.sock = None
+
+            if current_sock:
                 try:
-                    self.sock.close()
+                    current_sock.close()
                 except OSError:
                     pass
+
             if self._on_close:
                 self._on_close()
 
     def send_text(self, text):
-        """Seal the whole message object (so its type survives) and send it."""
-        inner = M.encode({"type": M.CHAT_MSG, "text": text})
-        sealed = self.chan.seal(inner)
-        if settings.DEBUG:
-            print(f"[wire] ct={sealed['ct'][:24]}... tag={sealed['tag'][:16]}...")
-        send_msg(self.sock, M.encode(sealed))
+        """
+        Send an encrypted chat message using the current socket.
+        """
+
+        inner = M.encode({
+            "type": M.CHAT_MSG,
+            "text": text
+        })
+
+        with self._send_lock:
+            if self.is_migrating():
+                raise ConnectionError("Cannot send message while port migration is in progress")
+            
+            with self._socket_lock:
+                current_sock = self.sock
+
+            if not self.alive or current_sock is None or self.chan is None:
+                raise ConnectionError("Chat connection is not active")
+
+            sealed = self.chan.seal(inner)
+
+            if settings.DEBUG:
+                print(
+                    f"[wire] ct={sealed['ct'][:24]}... "
+                    f"tag={sealed['tag'][:16]}..."
+                )
+
+            send_msg(current_sock, M.encode(sealed))
 
     def end(self):
         if self.alive and self.chan:
@@ -138,10 +519,6 @@ class ChatConnection:
                 self.sock.close()
             except OSError:
                 pass
-
-    # MTD HOOK (Section 5): add migrate()/handle_migrate() here. They pick a new
-    # random port, swap sockets, and KEEP self.chan unchanged so the session continues.
-
 
 def pick_p2p_port():
     """A listening port for this client's direct chats."""
