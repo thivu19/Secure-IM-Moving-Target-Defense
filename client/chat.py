@@ -528,7 +528,10 @@ class ChatConnection:
 
         while self.alive:
             try:
-                risk_triggered = self.risk_monitor.should_migrate()
+                risk_triggered = (
+                    self.role == "initiator"
+                    and self.risk_monitor.should_migrate()
+                )
 
                 periodic_triggered = (
                     self.role == "initiator"
