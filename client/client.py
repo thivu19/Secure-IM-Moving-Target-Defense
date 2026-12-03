@@ -18,10 +18,14 @@
         /decline <user>    decline an incoming invite
         /msg <text>        send a message in the current chat
         /end               end the current chat
+        /migrate           change the active chat's listening port (Section 5 MTD)
         /quit              log out and exit
         /help              show this list
 
-    MTD HOOK (Section 5): a /migrate command would be added in repl() below.
+    Hidden demo commands (Section 4 live attacks, deliberately NOT shown in /help
+    since they are attack tools, not normal user commands):
+        /replay            re-send the last message; the peer rejects it (freshness)
+        /modify [text]     send a message with a corrupted byte; the peer rejects it (integrity)
 """
 import os
 import socket
@@ -223,6 +227,23 @@ class Client:
                     print("Usage: /msg <text>")
                 elif self.chat_conn and self.chat_conn.alive:
                     self.chat_conn.send_text(text)
+                else:
+                    print("No active chat.")
+
+            # ---- demo: live replay / modify attacks (Section 4) ----
+            # Hidden on purpose: these are attack tools for the security demo, not
+            # normal user commands, so they're left out of /help.
+            elif line == "/replay":
+                if self.chat_conn and self.chat_conn.alive:
+                    self.chat_conn.replay_last()
+                else:
+                    print("No active chat.")
+
+            elif line == "/modify" or line.startswith("/modify "):
+                parts = line.split(None, 1)
+                text = parts[1].strip() if len(parts) > 1 and parts[1].strip() else "modified message"
+                if self.chat_conn and self.chat_conn.alive:
+                    self.chat_conn.send_modified(text)
                 else:
                     print("No active chat.")
 

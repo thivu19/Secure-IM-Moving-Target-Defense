@@ -46,6 +46,7 @@ class ChatConnection:
         self.chan = None                      # SecureChannel once the handshake completes
         self._on_message = None
         self._on_close = None
+        self._last_frame = None               # last sealed message sent (for the /replay demo)
 
         self.migration_key = None
         self.migration_epoch = 0
@@ -462,13 +463,13 @@ class ChatConnection:
                 try:
                     with self._recv_lock:
                         inner = self.chan.open(raw)
-                except SecurityError:
+                except SecurityError as e:
                     self.risk_monitor.record("integrity_fail")
 
                     if settings.DEBUG:
                         self._on_message(
-                            "[secure] dropped a message that failed "
-                            "its integrity/freshness check"
+                            f"[secure] dropped a message that failed a "
+                            f"security check -- {e}"
                         )
                     continue
 
@@ -580,6 +581,7 @@ class ChatConnection:
                 raise ConnectionError("Chat connection is not active")
 
             sealed = self.chan.seal(inner)
+            self._last_frame = sealed            # remember it for the /replay demo
 
             if settings.DEBUG:
                 print(
@@ -588,6 +590,51 @@ class ChatConnection:
                 )
 
             send_msg(current_sock, M.encode(sealed))
+
+    # ---- live attack demos (Section 4): make the SENDER misbehave so the peer
+    #      visibly rejects it on the running chat. Both hit the same open() path a
+    #      real attacker would. Harmless to normal operation; only used on demand.
+    def replay_last(self):
+        """DEMO (replay): re-send the previous message frame unchanged. Its sequence
+        number is no longer fresh, so the peer rejects it (freshness / 4.6)."""
+        with self._send_lock:
+            if self.is_migrating():
+                print("[demo] can't replay during a migration -- try again after it finishes.")
+                return
+            with self._socket_lock:
+                current_sock = self.sock
+            if not (self.alive and current_sock and self.chan and self._last_frame):
+                print("[demo] nothing to replay yet -- send a /msg first.")
+                return
+            if settings.DEBUG:
+                print(f"[demo] re-sending the previous frame unchanged "
+                      f"(seq={self._last_frame['seq']}) -- peer should reject it as a replay")
+            send_msg(current_sock, M.encode(self._last_frame))
+
+    def send_modified(self, text):
+        """DEMO (modify): seal a message, then corrupt part of the ciphertext before
+        sending. The HMAC no longer matches, so the peer rejects it before it ever
+        decrypts (integrity / 4.5). We keep the ciphertext valid base64 so the failure
+        is a clean integrity error, not a parse error."""
+        inner = M.encode({"type": M.CHAT_MSG, "text": text})
+        with self._send_lock:
+            if self.is_migrating():
+                print("[demo] can't modify during a migration -- try again after it finishes.")
+                return
+            with self._socket_lock:
+                current_sock = self.sock
+            if not (self.alive and current_sock and self.chan):
+                print("[demo] no active chat to modify in.")
+                return
+            sealed = self.chan.seal(inner)
+            before = sealed["ct"]
+            sealed["ct"] = before[:-2] + ("AA" if not before.endswith("AA") else "BB")
+            if settings.DEBUG:
+                print(f"[demo] corrupting ciphertext {before[:16]}... -> {sealed['ct'][:16]}... "
+                      f"-- peer should reject it (integrity)")
+            send_msg(current_sock, M.encode(sealed))
+            # note: we deliberately do NOT update self._last_frame here, so /replay
+            # still points at the last *valid* message.
 
     def end(self):
         if self.alive and self.chan:
