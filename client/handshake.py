@@ -4,8 +4,8 @@
     Description:
     - Authenticated client-to-client key exchange.
     - After SESSION_START, the two clients run an authenticated Diffie-Hellman
-      directly over their socket. Each signs a transcript binding both identities,
-      the session id, both DH public values, and fresh nonces -- so each side knows
+      directly over their socket. Each signs a transcript binding its own DH public value,
+      both identities, the session id, and a fresh nonce -- so each side knows
       it is talking to the intended peer for THIS session, and the server never
       sees the resulting key.
     - RSA is used only to SIGN the exchange (prove who we are), never to transport
