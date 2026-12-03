@@ -18,6 +18,7 @@
         python tools/test_attacks.py --case fabricate       # forge a fake message
         python tools/test_attacks.py --case replay          # resend an old message
         python tools/test_attacks.py --case session         # replay into another session
+        python tools/test_attacks.py --case forced_migration # risk logic: burst triggers a move, cooldown resists spam
 """
 import os
 import sys
@@ -201,28 +202,35 @@ def attack_login_replay(keys):
 
 
 # ---------------------------------------------------------------------------
-# Section 5 (MTD) -- add when migration is built.
+# Section 5 (MTD) -- risk-responsive migration logic (demo item 7)
 #
-# The flooding -> migration attack (demo item 7) is a LIVE demo (two clients +
-# an attacker hammering the port), not a unit test. But the risk logic in
-# client/risk.py is pure logic and can be checked here. Sketch:
-#
-# def attack_forced_migration():
-#     begin("forced_migration")
-#     from client.risk import RiskMonitor
-#     rm = RiskMonitor(threshold=5, window_sec=10, cooldown_sec=15, max_moves=5)
-#     ok  = not rm.should_migrate()                  # quiet -> no move
-#     for _ in range(3): rm.record("non_peer")       # 2+2+2 = 6 >= 5
-#     ok  = ok and rm.should_migrate()               # flood -> move
-#     rm.mark_migrated()
-#     for _ in range(3): rm.record("integrity_fail")
-#     ok  = ok and not rm.should_migrate()           # cooldown holds
-#     result(ok, "moves under attack, cooldown resists spam")
-#
-# Also worth adding once migration works: send a message, migrate (reusing the
-# SAME SecureChannel), then show a PRE-migration message replayed AFTER the move
-# is still rejected -- proving security holds across the move (5.1).
+# The *live* flooding demo (an attacker hammering the port so the client moves on
+# its own) is run on the real system with two clients. The decision logic in
+# client/risk.py is pure logic, so we can check it here: quiet traffic must NOT
+# trigger a move, a burst of suspicious events MUST, and the cooldown must resist
+# a forced-migration spam right after a move.
 # ---------------------------------------------------------------------------
+def attack_forced_migration():
+    begin("forced_migration")
+    from client.risk import RiskMonitor
+    rm = RiskMonitor(threshold=5, window_sec=10, cooldown_sec=15, max_moves=5)
+
+    quiet_ok = not rm.should_migrate()                 # quiet -> no move
+    v(f"quiet window: score={rm.current_score()} -> should_migrate={not quiet_ok and 'True' or 'False'}")
+
+    for _ in range(3):                                 # 3 x non_peer = 2+2+2 = 6 >= 5
+        rm.record("non_peer")
+    flood_ok = rm.should_migrate()                     # over threshold -> move
+    v(f"after a burst: score={rm.current_score()} (>= threshold 5) -> should_migrate=True")
+
+    rm.mark_migrated()                                 # a move just happened
+    for _ in range(3):
+        rm.record("integrity_fail")                    # more abuse immediately after
+    cooldown_ok = not rm.should_migrate()              # cooldown must hold
+    v("immediately after a move: cooldown blocks another migration")
+
+    result(quiet_ok and flood_ok and cooldown_ok,
+           "quiet=no move, burst=move, cooldown resists forced-migration spam")
 
 
 def _load_keys():
@@ -245,6 +253,7 @@ def main(case=None):
         "session":      lambda: attack_wrong_session(_peer_pair, "c2c"),
         "impersonate":  lambda: attack_impersonate(pubkeys, keys),
         "login_replay": lambda: attack_login_replay(keys),
+        "forced_migration": lambda: attack_forced_migration(),
     }
 
     print("=" * 60)
@@ -266,6 +275,8 @@ def main(case=None):
             cases[c]()
         header("FRESHNESS  (extra)")
         cases["session"]()
+        header("MTD / RISK  (Section 5)")
+        cases["forced_migration"]()
 
     print("\n" + "-" * 60)
     status = "ALL PASSED" if FAILED == 0 else "SOME FAILED"
@@ -284,3 +295,4 @@ if __name__ == "__main__":
     args = [a for a in args if a not in _brief and a not in _detail]
     case = args[1] if len(args) >= 2 and args[0] == "--case" else None
     main(case)
+    
