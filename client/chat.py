@@ -17,6 +17,7 @@
 """
 import socket
 import threading
+import time
 
 import settings
 from common import crypto
@@ -24,13 +25,13 @@ from common import messages as M
 from common.framing import send_msg, recv_msg
 from common.secure_channel import SecureChannel, SecurityError
 from client.handshake import peer_handshake
+from client.risk import RiskMonitor
 from client.migration import (
     create_listener,
     generate_token,
     migration_proof,
     verify_migration_proof,
 )
-
 
 class ChatConnection:
     def __init__(self, session_id, me, peer, role, my_private_key, peer_public_key):
@@ -49,6 +50,14 @@ class ChatConnection:
         self.migration_key = None
         self.migration_epoch = 0
         self.migration_count = 0
+
+        # Configures the monitor for risk events
+        self.risk_monitor = RiskMonitor(
+            threshold=settings.RISK_THRESHOLD,
+            window_sec=10,
+            cooldown_sec=settings.RISK_COOLDOWN_SEC,
+            max_moves=settings.MAX_MOVES
+        )
 
         self._socket_lock = threading.RLock()
         self._send_lock = threading.Lock()
@@ -72,9 +81,18 @@ class ChatConnection:
         lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         lsock.bind((bind_host, bind_port))
         lsock.listen(1)
+
         self.sock, _ = lsock.accept()
         lsock.close()
-        self._do_handshake()                  # SECURE
+
+        try:
+            self._do_handshake()
+        except Exception:
+            self.risk_monitor.record("non_peer")
+            self.sock.close()
+            self.sock = None
+            raise
+
         self.alive = True
 
     def connect(self, host, port):
@@ -107,6 +125,8 @@ class ChatConnection:
             "mtd:migration-proof"
         )
 
+        self.risk_monitor.record("connection")
+
         if settings.DEBUG:
             print(f"\n[secure] authenticated key exchange with {self.peer} done -- "
                   f"session key derived directly (server never saw it)")
@@ -115,7 +135,18 @@ class ChatConnection:
     def start_receiver(self, on_message, on_close=None):
         self._on_message = on_message
         self._on_close = on_close
-        threading.Thread(target=self._recv_loop, daemon=True).start()
+
+        # Start the message receiver.
+        threading.Thread(
+            target=self._recv_loop,
+            daemon=True
+        ).start()
+
+        # Start the automatic risk monitor.
+        threading.Thread(
+            target=self._risk_monitor_loop,
+            daemon=True
+        ).start()
 
     
     def _handle_migrate(self, msg, old_sock):
@@ -196,6 +227,8 @@ class ChatConnection:
                 self.sock = new_sock
                 self.migration_epoch = epoch
                 self.migration_count += 1
+
+            self.risk_monitor.mark_migrated()    
 
             new_sock = None  # Ownership transferred to the chat connection.
 
@@ -337,6 +370,8 @@ class ChatConnection:
                 self.migration_count += 1
                 self._migration_old_sock = None
 
+            self.risk_monitor.mark_migrated()
+
             new_sock = None     # Ownership transferred to the chat connection.
 
             # Release the receive thread onto the new socket.
@@ -428,6 +463,8 @@ class ChatConnection:
                     with self._recv_lock:
                         inner = self.chan.open(raw)
                 except SecurityError:
+                    self.risk_monitor.record("integrity_fail")
+
                     if settings.DEBUG:
                         self._on_message(
                             "[secure] dropped a message that failed "
@@ -435,7 +472,16 @@ class ChatConnection:
                         )
                     continue
 
-                msg = M.decode(inner)
+                try:
+                    msg = M.decode(inner)
+                except (ValueError, TypeError):
+                    self.risk_monitor.record("unparseable")
+
+                    if settings.DEBUG:
+                        print("\n[mtd] dropped an unparseable message")
+
+                    continue
+
                 t = msg.get("type")
 
                 # Handle incoming migration
@@ -474,6 +520,42 @@ class ChatConnection:
             if self._on_close:
                 self._on_close()
 
+    def _risk_monitor_loop(self):
+        """
+        Periodically check risk and trigger scheduled migrations.
+        """
+        last_periodic_migration = time.monotonic()
+
+        while self.alive:
+            try:
+                risk_triggered = self.risk_monitor.should_migrate()
+
+                periodic_triggered = (
+                    self.role == "initiator"
+                    and time.monotonic() - last_periodic_migration
+                    >= settings.MIGRATION_INTERVAL_SEC
+                )
+
+                if risk_triggered or periodic_triggered:
+                    if settings.DEBUG:
+                        reason = (
+                            "risk threshold reached"
+                            if risk_triggered
+                            else "periodic migration interval reached"
+                        )
+                        print(f"\n[mtd] {reason}; starting automatic migration")
+
+                    self.migrate()
+
+                    # Update the timer only after a successful migration.
+                    last_periodic_migration = time.monotonic()
+
+            except Exception as e:
+                if settings.DEBUG:
+                    print(f"\n[mtd] automatic migration failed: {e}")
+
+            time.sleep(1)
+            
     def send_text(self, text):
         """
         Send an encrypted chat message using the current socket.
