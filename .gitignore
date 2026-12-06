@@ -13,3 +13,7 @@ env/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Security: keys - never commit private keys
+keys/
+*.pem
