@@ -156,8 +156,10 @@ python tools/test_attacks.py             # full suite, ALL PASSED  (no server ne
 the chat continues, and the old endpoint no longer serves. In an active chat:
 ```
 alice>  /msg before the move
+bob>    /msg before the move
 alice>  /migrate                 # endpoint moves -> prints the new port (chat continues, same session)
 alice>  /msg after the move
+bob>    /msg after the move
 ```
 
 The `[mtd]` log shows the new port, the chat has moved, so the old port no longer carries it. 
@@ -193,7 +195,9 @@ Keys are provisioned up front with `tools/genkeys.py` and stored as PEM files in
 
 ## Moving-Target Defense
 
-_(Description to be added.)_
+### Moving-Target Defense (MTD)
+
+Implements dynamic port migration to reduce network exposure during active peer-to-peer communication. Supports manual, periodic, and risk-triggered migration while preserving the existing secure channel. Uses randomized ports, HMAC verification, and weighted risk monitoring to protect connections.
 
 ---
 
@@ -239,19 +243,19 @@ Mapping of requirement to code: To show where each requirement was implemented.
 
 | Requirement | Implemented in |
 |---|---|
-| 4.2 Authentication & authorization | `client/auth.py`, `server/auth.py` (signed challenge-response); `server/coordinator.py` (authorization) |
-| 4.3 Secure session establishment | `client/handshake.py` (authenticated Diffie-Hellman) |
-| 4.4 Confidentiality | `common/secure_channel.py` (`seal`/`open`) + `common/crypto.py` (`keystream`) |
-| 4.5 Integrity | `common/secure_channel.py` (HMAC tag, verified before decrypt) |
-| 4.6 Freshness & protocol state | `common/secure_channel.py` (sequence numbers + session id); `common/state.py` + `server/coordinator.py` (state machine) |
+| 4.1 Authentication & authorization | `client/auth.py`, `server/auth.py` (signed challenge-response); `server/coordinator.py` (authorization) |
+| 4.2 Secure session establishment | `client/handshake.py` (authenticated Diffie-Hellman) |
+| 4.3 Confidentiality | `common/secure_channel.py` (`seal`/`open`) + `common/crypto.py` (`keystream`) |
+| 4.4 Integrity | `common/secure_channel.py` (HMAC tag, verified before decrypt) |
+| 4.5 Freshness & protocol state | `common/secure_channel.py` (sequence numbers + session id); `common/state.py` + `server/coordinator.py` (state machine) |
 
 **Section 5 — Moving-Target Defense**
 
 | Requirement | Implemented in |
 |---|---|
-| 5. Port migration (move endpoint, reuse the same secure session) | `client/migration.py` (new random port, listener, token + HMAC proof); `client/chat.py` (`migrate` / `_handle_migrate`, same SecureChannel) |
-| 5. Migration trigger (manual / periodic / risk-responsive) | `client/client.py` (`/migrate`); `client/chat.py` (`_risk_monitor_loop`); `client/risk.py` (`RiskMonitor`) |
-| 5. Resist forced migration | `client/risk.py` (rolling-window score, cooldown, max-moves); tuned in `settings.py` |
+| 5.1 Port migration (move endpoint, reuse the same secure session) | `client/migration.py` (new random port, listener, token + HMAC proof); `client/chat.py` (`migrate` / `_handle_migrate`, same SecureChannel) |
+| 5.2. Migration trigger (manual / periodic / risk-responsive) | `client/client.py` (`/migrate`); `client/chat.py` (`_risk_monitor_loop`); `client/risk.py` (`RiskMonitor`) |
+| 5.3 Resist forced migration | `client/risk.py` (rolling-window score, cooldown, max-moves); tuned in `settings.py` |
 
 **Supporting modules** (used across the requirements above, not tied to a single one)
 
